@@ -70,6 +70,16 @@ function extractUsedTokens(usageMetadata?: GeminiUsageMetadata): UsedTokens | un
 export class GeminiService {
   constructor(private options: AdapterOptions) {}
 
+  private createClient() {
+    // since @google/genai 2.29 Node requests have no client-side timeout; restore the old 300 s bound (per attempt, so pRetry retries a hung call)
+    // a fresh object per client: the constructor writes baseUrl into httpOptions
+    const options = () => ({ apiKey: this.options.geminiApiKey, httpOptions: { timeout: 300_000 } });
+    const ai = new GoogleGenAI(options());
+    // @google/genai 3 defaults the Gemini Developer API to v1, which lacks preview models and the *-latest aliases; keep v1beta as in 2.x.
+    // Vertex/Enterprise mode (GOOGLE_GENAI_USE_VERTEXAI / GOOGLE_GENAI_USE_ENTERPRISE) still defaults to v1beta1, so leave it alone.
+    return ai.vertexai ? ai : new GoogleGenAI({ ...options(), apiVersion: "v1beta" });
+  }
+
   validate() {
     if (!this.options.geminiApiKey) {
       throw new Error("geminiApiKey is required");
@@ -77,9 +87,7 @@ export class GeminiService {
   }
 
   async measureTokensCount(content: string): Promise<number> {
-    const ai = new GoogleGenAI({
-      apiKey: this.options.geminiApiKey,
-    });
+    const ai = this.createClient();
     const countTokensResponse = await ai.models.countTokens({
       model: DEFAULT_MODEL,
       contents: content,
@@ -95,9 +103,7 @@ export class GeminiService {
       outputSchema: requestOutputSchema,
     } = request;
     const responseJsonSchema = getResponseJsonSchema(requestOutputSchema);
-    const ai = new GoogleGenAI({
-      apiKey: this.options.geminiApiKey,
-    });
+    const ai = this.createClient();
 
     const tryToGenerate = async () => {
       logger.debug("Making Google Gemini API call");

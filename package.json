@@ -18,12 +18,12 @@
   "license": "MIT",
   "description": "AdminForth completion adapter for Google Gemini models.",
   "dependencies": {
-    "@google/genai": "^2.15.0",
-    "@langchain/google-genai": "2.2.0",
+    "@google/genai": "^3.6.1",
+    "@langchain/google-genai": "2.3.8",
     "p-retry": "^9.0.0"
   },
   "peerDependencies": {
-    "@langchain/core": "^1.2.5",
+    "@langchain/core": "^1.5.1",
     "adminforth": "^4.7.3"
   },
   "release": {
