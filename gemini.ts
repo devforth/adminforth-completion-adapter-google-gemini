@@ -33,10 +33,14 @@ export type CompletionResult = {
   used_tokens?: UsedTokens;
 };
 
+// Thinking counts toward maxOutputTokens, without a reserve it cuts off the JSON of a caller with a small maxTokens
+const THINKING_TOKENS_RESERVE = 1024;
+
 const JSON_CODE_FENCE_RE = /^```(?:json)?\s*([\s\S]*?)\s*```$/i;
 
 function getResponseJsonSchema(outputSchema?: any) {
-  return outputSchema?.schema ?? outputSchema;
+  // complete(text, 100) of the positional form passes a number here
+  return typeof outputSchema === "object" ? outputSchema?.schema ?? outputSchema : undefined;
 }
 
 function unwrapJsonCodeFence(content: string | undefined) {
@@ -104,8 +108,9 @@ export class GeminiService {
     } = request;
     const responseJsonSchema = getResponseJsonSchema(requestOutputSchema);
     const ai = this.createClient();
+    let isSchemaRefused = false;
 
-    const tryToGenerate = async () => {
+    const tryToGenerate = async (): Promise<CompletionResult> => {
       logger.debug("Making Google Gemini API call");
       try {
         const response = await ai.models.generateContent({
@@ -117,18 +122,13 @@ export class GeminiService {
             },
           ],
           config: {
-            maxOutputTokens: requestMaxTokens,
+            maxOutputTokens: requestMaxTokens + (responseJsonSchema ? THINKING_TOKENS_RESERVE : 0),
             ...this.options.extraRequestBodyParameters,
             ...(responseJsonSchema
               ? {
-                  responseFormat: [
-                    {
-                      text: {
-                        mimeType: "application/json",
-                        schema: responseJsonSchema,
-                      },
-                    },
-                  ],
+                  responseMimeType: "application/json",
+                  responseSchema: undefined,
+                  responseJsonSchema: isSchemaRefused ? undefined : responseJsonSchema,
                 }
               : {}),
           },
@@ -141,8 +141,14 @@ export class GeminiService {
           used_tokens: extractUsedTokens(response.usageMetadata),
         };
       } catch (error) {
-        logger.error(`Error during Google Gemini API call: ${error}`);
         const errorMessage = error instanceof Error ? error.message : String(error);
+        // Gemini refuses a schema with a few hundred keys (an i18n batch), plain JSON mode has no such limit
+        if (responseJsonSchema && !isSchemaRefused && (error as { status?: number }).status === 400 && /schema/i.test(errorMessage)) {
+          logger.warn(`Google Gemini refused the output schema, repeating the request in JSON mode without it: ${errorMessage}`);
+          isSchemaRefused = true;
+          return tryToGenerate();
+        }
+        logger.error(`Error during Google Gemini API call: ${error}`);
         let googleErrorMessage = errorMessage;
         try {
           googleErrorMessage = JSON.parse(errorMessage).error.message;
