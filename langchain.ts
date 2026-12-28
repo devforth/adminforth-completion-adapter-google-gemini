@@ -74,11 +74,13 @@ class GeminiAgentModel extends ChatGoogleGenerativeAI {
     runManager?: StreamParams[2],
   ): AsyncGenerator<ChatGenerationChunk> {
     let lastUsage: Record<string, number | undefined> | undefined;
+    let hasContent = false;
     const client = this["client"];
 
     async function* rememberUsage(stream: AsyncIterable<any>) {
       for await (const response of stream) {
         lastUsage = response.usageMetadata ?? lastUsage;
+        hasContent ||= Boolean(response.candidates?.[0]?.content);
         yield response;
       }
     }
@@ -88,7 +90,11 @@ class GeminiAgentModel extends ChatGoogleGenerativeAI {
       client: {
         value: {
           generateContentStream: async (...args: Parameters<typeof client.generateContentStream>) => {
-            const { stream } = await client.generateContentStream(...args);
+            // LangChain repeats a stopped call unless it gets an AbortError, and signal.reason can be any error
+            if (options.signal?.aborted) throw new DOMException("This operation was aborted", "AbortError");
+            const { stream, response } = await client.generateContentStream(...args);
+            // rejects together with the stream, and the stream already reports that error
+            response.catch(() => {});
             return { stream: rememberUsage(stream) };
           },
         },
@@ -97,7 +103,8 @@ class GeminiAgentModel extends ChatGoogleGenerativeAI {
 
     yield* super._streamResponseChunks.call(model, messages, { ...options, streamUsage: false }, runManager);
 
-    if (lastUsage && this.streamUsage) {
+    // without content LangChain must see an empty stream and report it
+    if (hasContent && lastUsage && this.streamUsage && options.streamUsage !== false) {
       yield new ChatGenerationChunk({
         text: "",
         message: new AIMessageChunk({ content: "", usage_metadata: toUsageMetadata(lastUsage) }),

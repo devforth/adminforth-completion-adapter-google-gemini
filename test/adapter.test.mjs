@@ -4,11 +4,13 @@ import Adapter from "../dist/index.js";
 
 let replies = [];
 let lastRequest;
+let requests = 0;
 globalThis.fetch = async (_url, init) => {
+  requests++;
   lastRequest = JSON.parse(init.body);
-  return new Response(replies.shift().map((chunk) => `data: ${JSON.stringify(chunk)}\r\n\r\n`).join(""), {
-    headers: { "content-type": "text/event-stream" },
-  });
+  const reply = replies.shift();
+  const body = Array.isArray(reply) ? reply.map((chunk) => `data: ${JSON.stringify(chunk)}\r\n\r\n`).join("") : reply;
+  return new Response(body, { headers: { "content-type": "text/event-stream" } });
 };
 
 const content = (...parts) => ({ candidates: [{ index: 0, content: { role: "model", parts } }] });
@@ -86,6 +88,36 @@ test("parallel calls of one model keep their own usage", async () => {
 test("streamUsage: false leaves usage out", async () => {
   replies = [streams["every chunk has usage"]];
   assert.equal((await streamMessage(createModel({ streamUsage: false }))).usage_metadata, undefined);
+  replies = [streams["every chunk has usage"]];
+  assert.equal((await streamMessage(createModel().withConfig({ streamUsage: false }))).usage_metadata, undefined);
+});
+
+test("an answer without content gives no message, so the agent reports an error", async () => {
+  replies = [
+    [{ promptFeedback: { blockReason: "SAFETY" }, ...usage(0, 0) }],
+    [{ candidates: [{ index: 0, finishReason: "SAFETY" }], ...usage(0, 10) }],
+  ];
+  assert.equal(await streamMessage(createModel()), undefined);
+  assert.equal(await streamMessage(createModel()), undefined);
+});
+
+test("a broken stream ends its call and leaves no unhandled rejection", async (t) => {
+  const onUnhandled = t.mock.fn();
+  process.on("unhandledRejection", onUnhandled);
+  replies = [new ReadableStream({ start: (controller) => controller.error(new Error("connection lost")) })];
+  await assert.rejects(streamMessage(createModel()), /Error reading from the stream/);
+  await new Promise(setImmediate);
+  process.off("unhandledRejection", onUnhandled);
+
+  assert.equal(onUnhandled.mock.callCount(), 0);
+});
+
+test("a stopped call sends no request", async () => {
+  requests = 0;
+  replies = [streams["every chunk has usage"]];
+  await assert.rejects(streamMessage(createModel().withConfig({ signal: AbortSignal.abort() })), { name: "AbortError" });
+
+  assert.equal(requests, 0);
 });
 
 test("tool parameters go as JSON Schema, a list of types and unions included", async () => {
