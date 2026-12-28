@@ -1,3 +1,5 @@
+import { AIMessageChunk, type UsageMetadata } from "@langchain/core/messages";
+import { ChatGenerationChunk } from "@langchain/core/outputs";
 import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
 import { DEFAULT_MODEL, type AdapterOptions } from "./types.js";
 
@@ -38,70 +40,70 @@ function getGoogleLangChainAgentOptions(
   return options;
 }
 
-const GEMINI_SCHEMA_KEYS = new Set([
-  "description",
-  "enum",
-  "format",
-  "items",
-  "maxItems",
-  "minItems",
-  "nullable",
-  "properties",
-  "required",
-  "type",
-]);
-
-function sanitizeGeminiSchema(schema: unknown): unknown {
-  if (Array.isArray(schema)) {
-    return schema.map(sanitizeGeminiSchema);
-  }
-
-  if (!schema || typeof schema !== "object") {
-    return schema;
-  }
-
-  const sanitizedSchema: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(schema)) {
-    if (!GEMINI_SCHEMA_KEYS.has(key)) {
-      continue;
-    }
-
-    if (key === "properties" && value && typeof value === "object") {
-      sanitizedSchema.properties = Object.fromEntries(
-        Object.entries(value).map(([propertyName, propertySchema]) => [
-          propertyName,
-          sanitizeGeminiSchema(propertySchema),
-        ]),
-      );
-      continue;
-    }
-
-    sanitizedSchema[key] = sanitizeGeminiSchema(value);
-  }
-
-  return sanitizedSchema;
+// `parameters` of Gemini takes a subset of OpenAPI and refuses e.g. a list of types, `parametersJsonSchema` takes JSON Schema
+function sendParametersAsJsonSchema(tools: any[]) {
+  return tools.map((tool) => tool.functionDeclarations ? {
+    ...tool,
+    functionDeclarations: tool.functionDeclarations.map(({ parameters, ...declaration }: any) => ({
+      ...declaration,
+      ...(parameters ? { parametersJsonSchema: parameters } : {}),
+    })),
+  } : tool);
 }
 
-function sanitizeGeminiTools(tools: unknown): unknown {
-  if (!Array.isArray(tools)) {
-    return tools;
-  }
+type StreamParams = Parameters<ChatGoogleGenerativeAI["_streamResponseChunks"]>;
 
-  return tools.map((tool) => {
-    if (!tool || typeof tool !== "object" || !Array.isArray(tool.functionDeclarations)) {
-      return tool;
+function toUsageMetadata(usage: Record<string, number | undefined>): UsageMetadata {
+  const reasoning = usage.thoughtsTokenCount ?? 0;
+
+  return {
+    input_tokens: usage.promptTokenCount ?? 0,
+    output_tokens: (usage.candidatesTokenCount ?? 0) + reasoning,
+    total_tokens: usage.totalTokenCount ?? 0,
+    input_token_details: { cache_read: usage.cachedContentTokenCount ?? 0 },
+    output_token_details: { reasoning },
+  };
+}
+
+// LangChain leaves out thoughtsTokenCount and adds up the cached tokens of every chunk, though each chunk of Gemini
+// carries the total so far. So its own usage is off here, and the last usageMetadata goes out once, after the stream.
+class GeminiAgentModel extends ChatGoogleGenerativeAI {
+  async *_streamResponseChunks(
+    messages: StreamParams[0],
+    options: StreamParams[1],
+    runManager?: StreamParams[2],
+  ): AsyncGenerator<ChatGenerationChunk> {
+    let lastUsage: Record<string, number | undefined> | undefined;
+    const client = this["client"];
+
+    async function* rememberUsage(stream: AsyncIterable<any>) {
+      for await (const response of stream) {
+        lastUsage = response.usageMetadata ?? lastUsage;
+        yield response;
+      }
     }
 
-    return {
-      ...tool,
-      functionDeclarations: tool.functionDeclarations.map((declaration: any) => ({
-        ...declaration,
-        ...(declaration.parameters
-          ? { parameters: sanitizeGeminiSchema(declaration.parameters) }
-          : {}),
-      })),
-    };
-  });
+    // a copy per call: parallel calls share the model
+    const model = Object.create(this, {
+      client: {
+        value: {
+          generateContentStream: async (...args: Parameters<typeof client.generateContentStream>) => {
+            const { stream } = await client.generateContentStream(...args);
+            return { stream: rememberUsage(stream) };
+          },
+        },
+      },
+    });
+
+    yield* super._streamResponseChunks.call(model, messages, { ...options, streamUsage: false }, runManager);
+
+    if (lastUsage && this.streamUsage) {
+      yield new ChatGenerationChunk({
+        text: "",
+        message: new AIMessageChunk({ content: "", usage_metadata: toUsageMetadata(lastUsage) }),
+      });
+    }
+  }
 }
 
 export function createLangChainAgentSpec(params: {
@@ -113,7 +115,7 @@ export function createLangChainAgentSpec(params: {
     params.options.extraRequestBodyParameters,
   );
 
-  const model = new ChatGoogleGenerativeAI({
+  const model: ChatGoogleGenerativeAI = new GeminiAgentModel({
       model: params.options.model || DEFAULT_MODEL,
       apiKey: params.options.geminiApiKey,
       maxOutputTokens: params.maxTokens,
@@ -129,7 +131,7 @@ export function createLangChainAgentSpec(params: {
 
     return {
       ...request,
-      tools: sanitizeGeminiTools(request.tools) as typeof request.tools,
+      tools: sendParametersAsJsonSchema(request.tools) as typeof request.tools,
     };
   }) as typeof model.invocationParams;
 
