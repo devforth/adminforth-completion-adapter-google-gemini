@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
 import Adapter from "../dist/index.js";
 
 let replies = [];
@@ -29,9 +30,9 @@ function createModel(extraRequestBodyParameters) {
   return adapter.getLangChainAgentSpec({ maxTokens: 1000, purpose: "primary" }).model;
 }
 
-async function streamMessage(model) {
+async function streamMessage(model, input = "hi") {
   let message;
-  for await (const chunk of await model.stream("hi")) {
+  for await (const chunk of await model.stream(input)) {
     message = message ? message.concat(chunk) : chunk;
   }
   return message;
@@ -138,5 +139,28 @@ test("tool parameters go as JSON Schema, a list of types and unions included", a
   assert.deepEqual(lastRequest.tools[0].functionDeclarations, [
     { name: "open_record", description: "Opens a record", parametersJsonSchema: parameters },
     { name: "list_all", description: "Lists all", parametersJsonSchema: { type: "object", properties: {} } },
+  ]);
+});
+
+test("answers of another provider go to Gemini with their text and tool calls only", async () => {
+  const { model, middleware } = new Adapter({ geminiApiKey: "key" }).getLangChainAgentSpec({ maxTokens: 1000, purpose: "primary" });
+  const answer = (model_provider, content, tool_calls = []) => new AIMessage({ content, tool_calls, response_metadata: { model_provider } });
+  const messages = [
+    new HumanMessage("hi"),
+    answer("openai", [{ type: "reasoning", reasoning: "hm" }, { type: "text", text: "Hello" }]),
+    answer("anthropic", [{ type: "tool_use", id: "1", name: "list_all", input: {} }], [{ id: "1", name: "list_all", args: {} }]),
+    new ToolMessage({ tool_call_id: "1", name: "list_all", content: "[]" }),
+    answer("google-genai", [{ type: "thinking", thinking: "own", signature: "s" }, { type: "text", text: "Done" }]),
+    new HumanMessage("thanks"),
+  ];
+  replies = [streams["every chunk has usage"]];
+  await middleware[0].wrapModelCall({ messages }, (request) => streamMessage(model, request.messages));
+
+  const parts = lastRequest.contents.filter(({ role }) => role === "model").flatMap((message) => message.parts);
+  assert.deepEqual(parts.map(({ functionCall, ...part }) => functionCall?.name ?? part), [
+    { text: "Hello" },
+    "list_all",
+    { thought: true, text: "own", thoughtSignature: "s" },
+    { text: "Done" },
   ]);
 });

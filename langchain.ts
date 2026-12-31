@@ -1,4 +1,4 @@
-import { AIMessageChunk, type UsageMetadata } from "@langchain/core/messages";
+import { AIMessage, AIMessageChunk, type BaseMessage, type UsageMetadata } from "@langchain/core/messages";
 import { ChatGenerationChunk } from "@langchain/core/outputs";
 import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
 import { DEFAULT_MODEL, type AdapterOptions } from "./types.js";
@@ -113,6 +113,53 @@ class GeminiAgentModel extends ChatGoogleGenerativeAI {
   }
 }
 
+/**
+ * Leaves only the text and the tool calls of answers another provider wrote earlier in the chat:
+ * Gemini rejects their reasoning blocks and signatures.
+ */
+function dropForeignBlocks(message: BaseMessage): BaseMessage[] {
+  if (!AIMessage.isInstance(message) || !Array.isArray(message.content)) {
+    return [message];
+  }
+
+  const { model_provider: provider } = message.response_metadata as {
+    model_provider?: string;
+  };
+  if (!provider || provider === "google-genai") {
+    return [message];
+  }
+
+  const content = message.content.filter((block) => block.type === "text");
+  // Gemini also rejects a message without any part.
+  if (!content.length && !message.tool_calls?.length) {
+    return [];
+  }
+
+  return [
+    new AIMessage({
+      id: message.id,
+      content,
+      tool_calls: message.tool_calls,
+      response_metadata: message.response_metadata as Record<string, unknown>,
+    }),
+  ];
+}
+
+function createForeignBlocksMiddleware() {
+  return {
+    name: "GeminiForeignBlocksMiddleware",
+    async wrapModelCall<T extends { messages: BaseMessage[] }>(
+      request: T,
+      handler: (request: T) => unknown,
+    ) {
+      return handler({
+        ...request,
+        messages: request.messages.flatMap(dropForeignBlocks),
+      });
+    },
+  };
+}
+
 export function createLangChainAgentSpec(params: {
   options: AdapterOptions;
   maxTokens: number;
@@ -144,5 +191,6 @@ export function createLangChainAgentSpec(params: {
 
   return {
     model,
+    middleware: [createForeignBlocksMiddleware()],
   };
 }
