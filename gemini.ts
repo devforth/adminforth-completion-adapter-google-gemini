@@ -93,7 +93,7 @@ export class GeminiService {
   async measureTokensCount(content: string): Promise<number> {
     const ai = this.createClient();
     const countTokensResponse = await ai.models.countTokens({
-      model: DEFAULT_MODEL,
+      model: this.options.model || DEFAULT_MODEL,
       contents: content,
     });
 
@@ -154,7 +154,9 @@ export class GeminiService {
           googleErrorMessage = JSON.parse(errorMessage).error.message;
         } catch {
         }
-        throw new Error(`Error during Google Gemini API call: ${googleErrorMessage}`);
+        throw Object.assign(new Error(`Error during Google Gemini API call: ${googleErrorMessage}`), {
+          status: (error as { status?: number })?.status,
+        });
       }
     };
 
@@ -163,6 +165,11 @@ export class GeminiService {
       onFailedAttempt: ({ error, attemptNumber, retriesLeft, retriesConsumed }) => {
         logger.debug(`Attempt ${attemptNumber} failed. ${retriesLeft} retries left. ${retriesConsumed} retries consumed.`);
       },
-    });
+      // a wrong key or request fails the same way again; an error without a status is a network error
+      shouldRetry: ({ error }) => {
+        const { status } = error as { status?: number };
+        return !status || [408, 409, 429].includes(status) || status >= 500;
+      },
+    }).catch((error: Error) => ({ error: error.message }));
   }
 }
